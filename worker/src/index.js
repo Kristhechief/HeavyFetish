@@ -14,6 +14,10 @@
 
 const SITE = "https://heavyfetish.com";
 
+// Shown before every catalog name, so the catalogs are easy to tell apart from
+// other addons in Nuvio Discover and Search.
+const ADDON_NAME = "HeavyFetish";
+
 const PAGE_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -80,7 +84,7 @@ const SEARCH_CATALOGS = [
   {
     type: "movie",
     id: "hf-search",
-    name: "Search",
+    name: "HeavyFetish Search",
     extra: [{ name: "search", isRequired: true }, { name: "skip" }],
   },
 ];
@@ -187,7 +191,7 @@ async function handleManifest(env) {
       ...catalogs.map((catalog) => ({
         type: "movie",
         id: catalog.id,
-        name: catalog.name,
+        name: `${ADDON_NAME} · ${catalog.name}`,
         extra: [{ name: "skip" }],
       })),
       ...SEARCH_CATALOGS,
