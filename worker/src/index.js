@@ -129,9 +129,6 @@ export default {
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request);
       }
-      if (segments[0] === "debug" && segments[1] && ID_RE.test(segments[1])) {
-        return handleDebug(env, segments[1]);
-      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -703,61 +700,6 @@ async function handlePlay(env, id, qualityPart, request) {
     }
   }
   return text(lastError, 502);
-}
-
-// Temporary diagnostic route (remove before the final push if not needed).
-async function handleDebug(env, id) {
-  const entry = await getIndexEntry(env, id);
-  if (!entry || !entry.p) return json({ error: "not in meta", id }, 404);
-  const direct = await fetch(entry.p, {
-    headers: { ...BROWSER_HEADERS, Referer: `${SITE}/` },
-    redirect: "follow",
-  });
-  const html = await direct.text();
-  const variants = extractVariants(html);
-  const challenge = html.includes("data-pow") && html.includes("bunny-shield");
-  const chain = [];
-  for (const variant of variants) {
-    const step = { height: variant.height, status: 0, location: "", range: 0 };
-    try {
-      const first = await fetch(variant.url, {
-        headers: { "User-Agent": PAGE_UA, Referer: `${SITE}/` },
-        redirect: "manual",
-      });
-      step.status = first.status;
-      step.location = (first.headers.get("location") || "").slice(0, 200);
-      if (first.status >= 300 && first.status < 400) {
-        const target = new URL(first.headers.get("location"), SITE).href;
-        const second = await fetch(target, {
-          headers: { "User-Agent": PAGE_UA, Referer: `${SITE}/`, Range: "bytes=0-1023" },
-        });
-        step.range = second.status;
-        step.type = second.headers.get("content-type");
-        step.len = second.headers.get("content-length");
-        try {
-          await second.body?.cancel();
-        } catch {
-          // ignore
-        }
-      }
-    } catch (error) {
-      step.error = String((error && error.message) || error);
-    }
-    chain.push(step);
-  }
-  return json(
-    {
-      pageURL: entry.p,
-      pageStatus: direct.status,
-      pageBytes: html.length,
-      challenge,
-      title: extractVideoTitle(html),
-      variants: variants.map((v) => ({ height: v.height, key: v.key })),
-      chain,
-    },
-    200,
-    0
-  );
 }
 
 // ------------------------------------------------------------- data access
