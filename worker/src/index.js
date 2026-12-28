@@ -172,6 +172,7 @@ async function dispatchScrape(env) {
 
 async function handleManifest(env) {
   const catalogs = await getCatalogs(env);
+  const home = catalogs.find((c) => c.id === "hf-home") || { id: "hf-home", name: "Home" };
   const manifest = {
     id: "community.heavyfetish.catalogs",
     version: "1.0.0",
@@ -184,22 +185,23 @@ async function handleManifest(env) {
       { name: "meta", types: ["movie"], idPrefixes: ["hf-video-"] },
       { name: "stream", types: ["movie"], idPrefixes: ["hf-video-"] },
     ],
+    // One catalog in Nuvio Discover, named after the site. Its genre filter
+    // lists the site categories, so Discover shows: Movies / HeavyFetish / Anal.
+    // A genre is the plain category name ("Anal", "Latex", ...).
     catalogs: [
-      ...catalogs.map((catalog) => ({
+      {
         type: "movie",
-        id: catalog.id,
-        name: `${ADDON_NAME} · ${catalog.name}`,
-        // Every catalog offers the site categories as genre filters in Nuvio
-        // Discover. A genre is the plain category name ("Anal", "Latex", ...).
+        id: home.id,
+        name: ADDON_NAME,
         extra: [{ name: "genre", options: genreOptions(catalogs) }, { name: "skip" }],
-      })),
+      },
       ...SEARCH_CATALOGS,
     ],
   };
   return json(manifest, 200, 300);
 }
 
-// Category names shown in the Discover genre dropdown (every catalog except Home).
+// Category names shown in the Discover genre dropdown (every category except Home).
 function genreOptions(catalogs) {
   return catalogs.filter((catalog) => catalog.id !== "hf-home").map((catalog) => catalog.name);
 }
