@@ -527,11 +527,12 @@ async function fetchVideoPage(pageUrl) {
   return { html, title: extractVideoTitle(html), variants };
 }
 
-// Cached video page read for one Worker isolate.
-async function loadVideoPage(pageUrl) {
+// Cached video page read for one Worker isolate. Pass fresh=true to skip the
+// cache (see handlePlay: the /get_file links depend on the fetching IP).
+async function loadVideoPage(pageUrl, fresh = false) {
   const now = Date.now();
   const hit = playCache.get(pageUrl);
-  if (hit && hit.expires > now) return hit;
+  if (!fresh && hit && hit.expires > now) return hit;
   let page = null;
   try {
     page = await fetchVideoPage(pageUrl);
@@ -635,20 +636,38 @@ async function handlePlay(env, id, qualityPart, request) {
 
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return text("not found", 404);
-  const page = await loadVideoPage(entry.p);
+  let page = await loadVideoPage(entry.p);
   if (!page) return text("video page not available", 502);
-  const variant = page.variants.find((v) => v.height === height);
-  if (!variant) return text("quality not available", 404);
 
   const range = request.headers.get("range");
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const cacheKey = `${id}:${height}`;
+  let lastError = "stream unavailable";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // A cached page holds /get_file links tied to the IP that loaded it. If
+    // that link or the saved CDN address stops working, read the page again
+    // and resolve from the fresh links in this same request.
+    if (attempt > 0) {
+      cdnUrlCache.delete(cacheKey);
+      page = await loadVideoPage(entry.p, true);
+      if (!page) {
+        lastError = "video page not available";
+        continue;
+      }
+    }
+    const variant = page.variants.find((v) => v.height === height);
+    if (!variant) return text("quality not available", 404);
+
     let cdnUrl = null;
     try {
       cdnUrl = await resolveCdnUrl(id, variant);
     } catch {
       cdnUrl = null;
     }
-    if (!cdnUrl) return text("cdn address not available", 502);
+    if (!cdnUrl) {
+      cdnUrlCache.delete(cacheKey);
+      lastError = "cdn address not available";
+      continue;
+    }
 
     const headers = { "User-Agent": PAGE_UA, Referer: `${SITE}/` };
     if (range) headers.Range = range;
@@ -673,7 +692,8 @@ async function handlePlay(env, id, qualityPart, request) {
       return new Response(body, { status: upstream.status, headers: responseHeaders });
     }
     // The saved CDN address may have expired: drop it and resolve again.
-    cdnUrlCache.delete(`${id}:${height}`);
+    cdnUrlCache.delete(cacheKey);
+    lastError = "stream unavailable";
     if (upstream) {
       try {
         await upstream.body?.cancel();
@@ -682,7 +702,7 @@ async function handlePlay(env, id, qualityPart, request) {
       }
     }
   }
-  return text("stream unavailable", 502);
+  return text(lastError, 502);
 }
 
 // Temporary diagnostic route (remove before the final push if not needed).
