@@ -203,7 +203,14 @@ async function handleManifest(env) {
 
 // Category names shown in the Discover genre dropdown (every category except Home).
 function genreOptions(catalogs) {
-  return catalogs.filter((catalog) => catalog.id !== "hf-home").map((catalog) => catalog.name);
+  return catalogs
+    .filter((catalog) => catalog.id !== "hf-home")
+    .map((catalog) => catalog.name)
+    .sort((a, b) => {
+      const x = String(a).toLowerCase();
+      const y = String(b).toLowerCase();
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
 }
 
 async function handleCatalog(env, catalogId, extra) {

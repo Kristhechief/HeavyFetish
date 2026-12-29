@@ -2,7 +2,7 @@
 
 A free Stremio-protocol addon for [heavyfetish.com](https://heavyfetish.com). It gives Nuvio:
 
-- **Catalogs**: the home page and every category on `heavyfetish.com/categories/` (2 pages of each).
+- **Catalogs**: the home page and every category on `heavyfetish.com/categories/` (2 pages of each), listed alphabetically in the genre dropdown.
 - **Search**: by title, from the saved data in this repo (no live site search).
 - **Streams**: every quality the video page offers. Resolved only for the clicked title.
 
