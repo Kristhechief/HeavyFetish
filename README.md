@@ -42,6 +42,16 @@ The Worker cron trigger (`[triggers] crons` in `worker/wrangler.toml`) asks GitH
 - `data/search/hf/<first two letters>.json`: `{items: [[video number, title, poster], ...]}`. One file per two-letter key of every title word (stop words skipped).
 - `data/streams/hf/<last two digits>.json`: `{items: {<id>: {t: title, x: cache end (unix seconds), v: [[height, codec], ...]}}}`. Written by the Worker. `height` 0 means an unlabeled single file ("Auto").
 
+## Catalog requests
+
+- The Discover catalog sends `genre=<category>` to filter by category. The
+  values `All`, `All Genres`, `Home`, `Default` and an empty genre show the
+  Home catalog.
+- The Worker reads the JSON files from GitHub raw first and from jsDelivr
+  (`cdn.jsdelivr.net/gh/<repo>@<branch>/data`) as the fallback. A cached copy
+  is used when both sources fail, so a short GitHub outage does not leave the
+  catalogs empty.
+
 ## Repo secrets (Settings -> Secrets and variables -> Actions)
 
 | Secret | Used by | What it needs |

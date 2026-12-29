@@ -220,7 +220,8 @@ async function handleCatalog(env, catalogId, extra) {
 
   const { skip, genre } = parseExtras(extra);
   let catalog = await getCatalog(env, catalogId);
-  if (genre) {
+  // Nuvio can send "All" / "All Genres" for the unfiltered list.
+  if (genre && !/^(all|all genres|home|default)$/i.test(genre)) {
     // A genre filter is a site category: serve that category's catalog instead.
     const catalogs = await getCatalogs(env);
     const wanted = genre.toLowerCase();
@@ -735,23 +736,45 @@ function dataBase(env) {
   return `https://raw.githubusercontent.com/${env.GH_REPO}/${env.GH_BRANCH || "main"}/data`;
 }
 
+// GitHub raw is the first source. The jsDelivr copy of the same repo is the
+// fallback, so one failed or slow raw request does not leave a catalog empty.
+function dataBases(env) {
+  if (env.DATA_BASE) return [env.DATA_BASE.replace(/\/+$/, "")];
+  const branch = env.GH_BRANCH || "main";
+  return [
+    `https://raw.githubusercontent.com/${env.GH_REPO}/${branch}/data`,
+    `https://cdn.jsdelivr.net/gh/${env.GH_REPO}@${branch}/data`,
+  ];
+}
+
 async function fetchData(env, path) {
   const url = `${dataBase(env)}/${path}`;
   const now = Date.now();
   const hit = dataCache.get(url);
   if (hit && hit.expires > now) return hit.data;
 
-  const response = await fetch(url, { headers: { "User-Agent": "heavyfetish-nuvio-addon" } });
-  if (!response.ok) throw new Error(`data fetch failed: ${response.status} ${path}`);
-  const data = await response.json();
-
-  if (dataCache.size > 100) {
-    for (const [key, value] of dataCache) {
-      if (value.expires <= now) dataCache.delete(key);
+  let lastError = null;
+  for (const base of dataBases(env)) {
+    try {
+      const response = await fetch(`${base}/${path}`, {
+        headers: { "User-Agent": "heavyfetish-nuvio-addon" },
+      });
+      if (!response.ok) throw new Error(`data fetch failed: ${response.status} ${path}`);
+      const data = await response.json();
+      if (dataCache.size > 100) {
+        for (const [key, value] of dataCache) {
+          if (value.expires <= now) dataCache.delete(key);
+        }
+      }
+      dataCache.set(url, { data, expires: now + DATA_CACHE_MS });
+      return data;
+    } catch (error) {
+      lastError = error;
     }
   }
-  dataCache.set(url, { data, expires: now + DATA_CACHE_MS });
-  return data;
+  // An old copy is better than an empty catalog.
+  if (hit) return hit.data;
+  throw lastError || new Error(`data fetch failed: ${path}`);
 }
 
 async function getCatalogs(env) {
