@@ -541,15 +541,19 @@ def main() -> int:
         output_catalogs.append(
             {"id": catalog_id, "name": catalog["name"], "url": catalog["url"], "count": len(items)}
         )
+        fresh_ids = {item["id"] for item in fresh}
         for item in items:
             bucket = meta_shards.setdefault(meta_bucket(item["id"]), {})
             entry = bucket.setdefault(item["id"], {"p": item["pageURL"], "c": []})
             if catalog_id not in entry["c"]:
                 entry["c"].append(catalog_id)
-            # Save the snapshot once, when the title is first seen.
-            if "t" not in entry:
-                entry.update(meta_snapshot(item))
-            search_items.setdefault(item["id"], item)
+            # Snapshot and search row only for the current listing pages: the
+            # older crawled pages stay in the catalog with id, page URL and
+            # catalog ids only, so the repository stays small.
+            if item["id"] in fresh_ids:
+                if "t" not in entry:
+                    entry.update(meta_snapshot(item))
+                search_items.setdefault(item["id"], item)
 
     # Keep meta entries of titles that left the listing pages after the viewer
     # loaded them, so their details and stream lookup still work.
