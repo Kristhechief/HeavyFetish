@@ -2,7 +2,7 @@
 
 A free Stremio-protocol addon for [heavyfetish.com](https://heavyfetish.com). It gives Nuvio:
 
-- **Catalogs**: the home page and every category on `heavyfetish.com/categories/` (2 pages of each), listed alphabetically in the genre dropdown.
+- **Catalogs**: the home page and every category on `heavyfetish.com/categories/`, listed alphabetically in the genre dropdown. There is no page limit: every run refreshes page 1 and 2 of each catalog and then crawls more older pages (state in `data/crawl-state.json`), so each catalog grows until it holds every video of that category. A video that is listed in several categories stays in every one of them.
 - **Search**: by title, from the saved data in this repo (no live site search).
 - **Streams**: every quality the video page offers. Resolved only for the clicked title.
 
@@ -36,6 +36,8 @@ The Worker cron trigger (`[triggers] crons` in `worker/wrangler.toml`) asks GitH
 
 ## Data layout
 
+- `data/catalog/<id>.json`: kept items are never removed; new pages are appended, so the catalog keeps the full list of its category.
+- `data/crawl-state.json`: next page to crawl and last page of every catalog.
 - `data/catalogs.json`: `[{id, name, url, count}]`. Ids: `hf-home`, `hf-cat-<slug>`.
 - `data/catalog/<id>.json`: `{id, name, url, items: [...]}`. Item fields: `id` (`hf-video-<number>`), `title`, `poster`, `background`, `duration` (seconds), `views`, `rating` (percent), `created`, `uploader`, `pageURL`.
 - `data/meta/hf/<last two digits>.json`: `{items: {<id>: {p: pageURL, c: [catalog ids], t: title, o: poster, b: background, d: created, r: duration, v: views, u: uploader, g: rating}}}`. Entries are kept when a title leaves the catalog pages, so a title on the viewer's screen keeps its details and its stream lookup.

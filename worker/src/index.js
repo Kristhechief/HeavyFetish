@@ -35,7 +35,7 @@ const BROWSER_HEADERS = {
 };
 
 const DATA_CACHE_MS = 120000; // in-isolate cache for data/*.json
-const MAX_ITEMS_PER_RESPONSE = 200;
+const MAX_ITEMS_PER_RESPONSE = 500;
 const SEARCH_PAGE_SIZE = 60;
 const ID_RE = /^hf-video-\d+$/;
 const CATALOG_ID_RE = /^hf-[a-z0-9-]+$/;
@@ -175,7 +175,7 @@ async function handleManifest(env) {
   const home = catalogs.find((c) => c.id === "hf-home") || { id: "hf-home", name: "Home" };
   const manifest = {
     id: "community.heavyfetish.catalogs",
-    version: "1.0.0",
+    version: "1.2.0",
     name: "HeavyFetish",
     description: "HeavyFetish catalogs by category, plus title search, with video sources in each available quality.",
     types: ["movie"],
@@ -194,11 +194,12 @@ async function handleManifest(env) {
         id: home.id,
         name: ADDON_NAME,
         extra: [{ name: "genre", options: genreOptions(catalogs) }, { name: "skip" }],
+        extraSupported: ["genre", "skip"],
       },
       ...SEARCH_CATALOGS,
     ],
   };
-  return json(manifest, 200, 300);
+  return json(manifest, 200, 60);
 }
 
 // Category names shown in the Discover genre dropdown (every category except Home).

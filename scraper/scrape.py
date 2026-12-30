@@ -13,7 +13,13 @@ stop words are skipped). Each search row is [video number, title, poster]. So
 one search or play request reads only a small file.
 
 Catalogs = the home page plus every category on heavyfetish.com/categories/.
-Each catalog fetches page 1 and page 2 of its listing (24 items per page).
+There is no page limit: every run refreshes page 1 and 2 of every catalog and
+then keeps crawling the older pages (page 3, 4, ...) until the end of each
+category. A small state file (data/crawl-state.json) remembers the next page
+of each catalog, so a run that stops at its time budget continues next run.
+New items are added to the saved catalog; old items are kept, so a catalog
+holds every video the site listed in that category. A video that belongs to
+several categories (tags) stays in every one of them.
 Video pages are NOT fetched here. Streams are resolved later, only for the
 title the user clicks.
 """
@@ -22,6 +28,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
 import re
 import sys
 import time
@@ -35,12 +42,17 @@ from urllib3.util.retry import Retry
 SITE = "https://heavyfetish.com"
 HOME_URL = f"{SITE}/"
 CATEGORIES_URL = f"{SITE}/categories/"
-PAGES_PER_CATALOG = 2
-MAX_WORKERS = 6
+# Newest pages refreshed on every run (keeps the top of every catalog fresh).
+FRESH_PAGES = 2
+# Seconds one run may spend on the older pages (page 3 and up).
+CRAWL_BUDGET_S = int(os.environ.get("CRAWL_BUDGET_SECONDS", "660"))
+CRAWL_STATE = DATA_STATE = None  # set after DATA is defined
+MAX_WORKERS = 8
 TIMEOUT = 25
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+CRAWL_STATE = DATA / "crawl-state.json"
 CATALOG_DIR = DATA / "catalog"
 META_DIR = DATA / "meta"
 SEARCH_DIR = DATA / "search"
@@ -279,13 +291,36 @@ def get_category_catalogs() -> list[dict]:
     return catalogs
 
 
-def page_urls(catalog: dict) -> list[str]:
-    """Page 1..N URLs for a listing."""
-    base = catalog["url"].rstrip("/")
-    urls = [catalog["url"]]
-    for page in range(2, PAGES_PER_CATALOG + 1):
-        urls.append(f"{base}/{page}/")
-    return urls
+def page_url(catalog: dict, page: int) -> str:
+    """URL of one listing page (1 = the catalog URL itself)."""
+    if page <= 1:
+        return catalog["url"]
+    if catalog["id"] == "hf-home":
+        return f"{SITE}/{page}/"
+    return f"{catalog['url'].rstrip('/')}/{page}/"
+
+
+def last_page_number(html: str, catalog: dict) -> int:
+    """Highest page number shown by the listing's pager (1 when no pager)."""
+    if catalog["id"] == "hf-home":
+        pattern = r'href="(?:https?://heavyfetish\.com)?/(\d+)/'
+    else:
+        path = catalog["url"].rstrip("/").split("heavyfetish.com/", 1)[-1].strip("/")
+        pattern = r'href="(?:https?://heavyfetish\.com)?/' + re.escape(path) + r'/(\d+)/'
+    return max((int(match) for match in re.findall(pattern, html)), default=1)
+
+
+def load_crawl_state() -> dict:
+    try:
+        state = json.loads(CRAWL_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"next": {}, "last": {}}
+    if not isinstance(state, dict):
+        return {"next": {}, "last": {}}
+    return {
+        "next": state.get("next") if isinstance(state.get("next"), dict) else {},
+        "last": state.get("last") if isinstance(state.get("last"), dict) else {},
+    }
 
 
 def write_if_changed(path: Path, obj) -> bool:
@@ -355,101 +390,169 @@ def search_row(item: dict) -> list:
 
 
 def main() -> int:
-    home_urls = page_urls({"url": HOME_URL})
+    started = time.time()
+    deadline = started + CRAWL_BUDGET_S
     catalogs = [{"id": "hf-home", "name": "Home", "url": HOME_URL}]
     catalogs += get_category_catalogs()
+    by_id = {catalog["id"]: catalog for catalog in catalogs}
 
-    # Home stays first; the genre catalogs are alphabetical.
-    catalogs = catalogs[:1] + sorted(
-        catalogs[1:], key=lambda entry: (entry["name"].casefold(), entry["id"])
-    )
-
-    # Fetch every listing page in a small thread pool.
-    jobs = []
-    for catalog in catalogs:
-        urls = home_urls if catalog["id"] == "hf-home" else page_urls(catalog)
-        for page_url in urls:
-            jobs.append((catalog["id"], page_url))
-
-    results: dict[tuple[str, str], list[dict]] = {}
+    state = load_crawl_state()
+    next_page = {cid: state["next"].get(cid, FRESH_PAGES + 1) for cid in by_id}
+    last_page = {cid: state["last"].get(cid, 0) for cid in by_id}
     failures = 0
 
     def run(job):
-        catalog_id, page_url = job
+        catalog_id, url = job
         try:
-            return job, parse_listing(fetch_html(page_url)), None
+            return job, fetch_html(url), None
         except Exception as error:  # noqa: BLE001
-            return job, [], error
+            return job, None, error
 
+    # ---- 1. Fresh pages (1..FRESH_PAGES) of every catalog.
+    fresh_jobs = [
+        (catalog["id"], page_url(catalog, page))
+        for catalog in catalogs
+        for page in range(1, FRESH_PAGES + 1)
+    ]
+    fresh_items: dict[str, list[dict]] = {}
+    fresh_pages_ok: dict[str, int] = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for (catalog_id, page_url), items, error in pool.map(run, jobs):
-            if error is not None:
-                failures += 1
-                log(f"WARN listing failed: {page_url}: {error}")
+        results = list(pool.map(run, fresh_jobs))
+    for (catalog_id, url), html, error in results:
+        if error is not None:
+            failures += 1
+            log(f"WARN listing failed: {url}: {error}")
+            continue
+        fresh_pages_ok[catalog_id] = fresh_pages_ok.get(catalog_id, 0) + 1
+        if url == page_url(by_id[catalog_id], 1):
+            found_last = last_page_number(html, by_id[catalog_id])
+            last_page[catalog_id] = max(last_page.get(catalog_id, 0), found_last)
+        bucket = fresh_items.setdefault(catalog_id, [])
+        seen = {item["id"] for item in bucket}
+        for item in parse_listing(html):
+            if item["id"] in seen:
                 continue
-            results[(catalog_id, page_url)] = items
+            seen.add(item["id"])
+            bucket.append(item)
 
+    # ---- 2. Older pages (page 3 and up), one page per round for every open
+    # catalog, until all catalogs are done or the time budget is used up.
+    deep_items: dict[str, list[dict]] = {}
+    deep_seen: dict[str, set] = {}
+    prev_page_ids: dict[str, set] = {}
+    failed_this_run: set[str] = set()
+    rounds = 0
+
+    while time.time() < deadline:
+        jobs = []
+        for catalog in catalogs:
+            catalog_id = catalog["id"]
+            if catalog_id in failed_this_run:
+                continue
+            nxt = next_page[catalog_id]
+            if nxt == -1:
+                continue
+            if last_page.get(catalog_id) and nxt > last_page[catalog_id]:
+                next_page[catalog_id] = -1
+                continue
+            jobs.append((catalog_id, page_url(catalog, nxt)))
+        if not jobs:
+            break
+        rounds += 1
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            results = list(pool.map(run, jobs))
+        for (catalog_id, url), html, error in results:
+            page_no = next_page[catalog_id]
+            if error is not None:
+                message = str(error)
+                if "404" in message or "410" in message:
+                    next_page[catalog_id] = -1
+                    log(f"crawl {catalog_id}: end of catalog before page {page_no}")
+                else:
+                    failures += 1
+                    failed_this_run.add(catalog_id)
+                    log(f"WARN crawl failed: {url}: {error}")
+                continue
+            items = parse_listing(html)
+            ids = {item["id"] for item in items}
+            # Empty page, or the same page again (the pager clamps at the end).
+            if not items or ids == prev_page_ids.get(catalog_id):
+                next_page[catalog_id] = -1
+                log(f"crawl {catalog_id}: end of catalog at page {page_no}")
+                continue
+            prev_page_ids[catalog_id] = ids
+            seen = deep_seen.setdefault(catalog_id, set())
+            target = deep_items.setdefault(catalog_id, [])
+            added = 0
+            for item in items:
+                if item["id"] in seen:
+                    continue
+                seen.add(item["id"])
+                target.append(item)
+                added += 1
+            next_page[catalog_id] = page_no + 1
+            if last_page.get(catalog_id) and page_no >= last_page[catalog_id]:
+                next_page[catalog_id] = -1
+            if added:
+                log(f"crawl {catalog_id}: page {page_no} +{added} videos")
+        if time.time() >= deadline:
+            break
+
+    log(f"crawl rounds this run: {rounds}, used {int(time.time() - started)}s")
+
+    # ---- 3. Merge: fresh pages first, then the saved catalog, then the new
+    # older pages. Nothing is dropped: a video with several tags stays in every
+    # category catalog it was listed in.
     output_catalogs = []
     kept_ids = set()
     meta_shards: dict[str, dict] = {}
     search_items: dict[str, dict] = {}
 
     for catalog in catalogs:
-        urls = home_urls if catalog["id"] == "hf-home" else page_urls(catalog)
-        items: list[dict] = []
-        seen: set[str] = set()
-        ok_pages = 0
-        for page_url in urls:
-            if (catalog["id"], page_url) not in results:
-                continue
-            ok_pages += 1
-            for item in results[(catalog["id"], page_url)]:
-                if item["id"] in seen:
+        catalog_id = catalog["id"]
+        target = CATALOG_DIR / f"{catalog_id}.json"
+        old_items: list[dict] = []
+        if target.exists():
+            try:
+                old_items = json.loads(target.read_text(encoding="utf-8")).get("items") or []
+            except (OSError, ValueError):
+                old_items = []
+        fresh = fresh_items.get(catalog_id, [])
+        if not fresh_pages_ok.get(catalog_id) and old_items:
+            # Every fresh page failed: keep the previous catalog file untouched.
+            log(f"WARN catalog {catalog_id} has no fresh data, keeping old file")
+            items = old_items
+        else:
+            by_item = {}
+            items = []
+            for item in fresh + old_items + deep_items.get(catalog_id, []):
+                if item["id"] in by_item:
                     continue
-                seen.add(item["id"])
+                by_item[item["id"]] = item
                 items.append(item)
-        if not ok_pages:
-            # Every page failed: keep the previous catalog file when there is one.
-            log(f"WARN catalog {catalog['id']} has no fresh data, keeping old file")
-            if (CATALOG_DIR / f"{catalog['id']}.json").exists():
-                kept_ids.add(catalog["id"])
-                try:
-                    old = json.loads((CATALOG_DIR / f"{catalog['id']}.json").read_text(encoding="utf-8"))
-                    output_catalogs.append(
-                        {
-                            "id": catalog["id"],
-                            "name": catalog["name"],
-                            "url": catalog["url"],
-                            "count": len(old.get("items") or []),
-                        }
-                    )
-                except (OSError, ValueError):
-                    pass
-            continue
         if not items:
             continue
 
-        kept_ids.add(catalog["id"])
         write_if_changed(
-            CATALOG_DIR / f"{catalog['id']}.json",
-            {"id": catalog["id"], "name": catalog["name"], "url": catalog["url"], "items": items},
+            target,
+            {"id": catalog_id, "name": catalog["name"], "url": catalog["url"], "items": items},
         )
+        kept_ids.add(catalog_id)
         output_catalogs.append(
-            {"id": catalog["id"], "name": catalog["name"], "url": catalog["url"], "count": len(items)}
+            {"id": catalog_id, "name": catalog["name"], "url": catalog["url"], "count": len(items)}
         )
         for item in items:
             bucket = meta_shards.setdefault(meta_bucket(item["id"]), {})
             entry = bucket.setdefault(item["id"], {"p": item["pageURL"], "c": []})
-            if catalog["id"] not in entry["c"]:
-                entry["c"].append(catalog["id"])
+            if catalog_id not in entry["c"]:
+                entry["c"].append(catalog_id)
             # Save the snapshot once, when the title is first seen.
             if "t" not in entry:
                 entry.update(meta_snapshot(item))
             search_items.setdefault(item["id"], item)
 
-    # The listings rotate fast: about 5% of the titles leave every catalog page
-    # between two runs. Keep their meta entries so a title that is still on the
-    # viewer's screen keeps its details and its stream lookup.
+    # Keep meta entries of titles that left the listing pages after the viewer
+    # loaded them, so their details and stream lookup still work.
     previous_meta_dir = META_DIR / SITE_PREFIX
     if previous_meta_dir.exists():
         for path in sorted(previous_meta_dir.glob("*.json")):
@@ -484,6 +587,15 @@ def main() -> int:
     write_shards(META_DIR / SITE_PREFIX, meta_shards, lambda items: {"items": items})
     write_shards(SEARCH_DIR / SITE_PREFIX, search_shards, lambda items: {"items": items})
 
+    # Save the crawl state so the next run continues at the next page.
+    write_if_changed(
+        CRAWL_STATE,
+        {
+            "next": {cid: next_page.get(cid, FRESH_PAGES + 1) for cid in by_id},
+            "last": {cid: last_page.get(cid, 0) for cid in by_id},
+        },
+    )
+
     total = sum(c["count"] for c in output_catalogs)
     biggest = max((len(v) for v in search_shards.values()), default=0)
     log(
@@ -492,7 +604,6 @@ def main() -> int:
         f"(largest {biggest} items), {failures} failed page(s)"
     )
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
