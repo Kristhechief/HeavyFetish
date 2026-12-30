@@ -129,6 +129,9 @@ export default {
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request);
       }
+      if (segments[0] === "img") {
+        return handleImage(request);
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -175,7 +178,7 @@ async function handleManifest(env) {
   const home = catalogs.find((c) => c.id === "hf-home") || { id: "hf-home", name: "Home" };
   const manifest = {
     id: "community.heavyfetish.catalogs",
-    version: "1.2.0",
+    version: "1.3.0",
     name: "HeavyFetish",
     description: "HeavyFetish catalogs by category, plus title search, with video sources in each available quality.",
     types: ["movie"],
@@ -300,7 +303,7 @@ async function handleSearch(env, site, extra) {
     id: `${site}-video-${row[0]}`,
     type: "movie",
     name: row[1],
-    poster: row[2] || undefined,
+    poster: imageProxy(row[2]) || undefined,
     posterShape: "landscape",
   }));
   return json({ metas }, 200, 60);
@@ -345,8 +348,8 @@ async function handleMeta(env, id) {
     id,
     type: "movie",
     name: item.title,
-    poster: item.poster || undefined,
-    background: item.background || undefined,
+    poster: imageProxy(item.poster) || undefined,
+    background: imageProxy(item.background) || undefined,
     description: summaryText(item),
     runtime: item.duration ? runtimeText(item.duration) : undefined,
     genres: genres.length ? genres : undefined,
@@ -820,14 +823,76 @@ async function getIndexEntry(env, id) {
 
 // ------------------------------------------------------------------ helpers
 
+// Posters are served through this Worker: heavyfetish.com puts its images
+// behind the Bunny Shield bot check, so a player or mobile app that loads them
+// directly gets a slow challenge or no image. The Worker sends the browser
+// headers, caches the image at the Cloudflare edge and returns it fast.
+const IMAGE_PROXY_BASE = "https://heavyfetish-nuvio.krisfetish.workers.dev";
+const IMAGE_PATH_RE = /^https:\/\/heavyfetish\.com\/contents\/videos_screenshots\/[A-Za-z0-9_\/.-]+\.(?:jpe?g|webp|png)$/i;
+
+function imageProxy(url) {
+  if (typeof url !== "string" || !url) return url;
+  if (!IMAGE_PATH_RE.test(url)) return url;
+  return `${IMAGE_PROXY_BASE}/img?u=${encodeURIComponent(url)}`;
+}
+
+const IMAGE_HEADERS = {
+  "User-Agent": PAGE_UA,
+  Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  Referer: `${SITE}/`,
+  "Sec-Fetch-Dest": "image",
+  "Sec-Fetch-Mode": "no-cors",
+  "Sec-Fetch-Site": "same-origin",
+};
+
+async function handleImage(request) {
+  const url = new URL(request.url);
+  const target = url.searchParams.get("u") || "";
+  if (!IMAGE_PATH_RE.test(target)) return text("bad image", 400);
+  const cache = caches.default;
+  const cacheKey = new Request(`${url.origin}/img?u=${encodeURIComponent(target)}`, { method: "GET" });
+  try {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  } catch {
+    // cache not available: fetch directly
+  }
+  let upstream = null;
+  try {
+    upstream = await fetch(target, {
+      headers: IMAGE_HEADERS,
+      cf: { cacheEverything: true, cacheTtl: 604800 },
+    });
+  } catch {
+    upstream = null;
+  }
+  const type = upstream ? upstream.headers.get("content-type") || "" : "";
+  if (!upstream || !upstream.ok || !/^image\//i.test(type)) {
+    // Let the client try the original address if the fetch failed.
+    return Response.redirect(target, 302);
+  }
+  const headers = new Headers();
+  headers.set("Content-Type", type);
+  headers.set("Cache-Control", "public, max-age=604800, immutable");
+  headers.set("Access-Control-Allow-Origin", "*");
+  const response = new Response(upstream.body, { status: 200, headers });
+  try {
+    await cache.put(cacheKey, response.clone());
+  } catch {
+    // ignore cache write errors
+  }
+  return response;
+}
+
 function toMeta(item) {
   return {
     id: item.id,
     type: "movie",
     name: item.title,
-    poster: item.poster || undefined,
+    poster: imageProxy(item.poster) || undefined,
     posterShape: "landscape",
-    background: item.background || undefined,
+    background: imageProxy(item.background) || undefined,
     runtime: item.duration ? runtimeText(item.duration) : undefined,
     description: summaryText(item),
   };
